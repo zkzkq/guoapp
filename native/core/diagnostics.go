@@ -6,39 +6,25 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
 
-const diagnosticLogBytes = 5 * 1024 * 1024
-
-const diagnosticLogBackups = 2
+const diagnosticLogBytes = 10 * 1024 * 1024
 
 type diagnosticEvent struct {
-	HTTPStatus         int       `json:"httpStatus,omitempty"`
-	Client             string    `json:"client,omitempty"`
-	Protocol           string    `json:"protocol,omitempty"`
-	CFRay              string    `json:"cfRay,omitempty"`
-	ResponseType       string    `json:"responseType,omitempty"`
-	RequestedQuality   int       `json:"requestedQuality,omitempty"`
-	Time               time.Time `json:"time"`
-	Level              string    `json:"level"`
-	Event              string    `json:"event"`
-	Source             string    `json:"source,omitempty"`
-	DramaID            string    `json:"dramaId,omitempty"`
-	DramaTitle         string    `json:"dramaTitle,omitempty"`
-	Episode            int       `json:"episode,omitempty"`
-	Run                uint64    `json:"run,omitempty"`
-	StartSeconds       float64   `json:"startSeconds,omitempty"`
-	Host               string    `json:"host,omitempty"`
-	OffsetBytes        int64     `json:"offsetBytes,omitempty"`
-	TotalBytes         int64     `json:"totalBytes,omitempty"`
-	Attempt            int       `json:"attempt,omitempty"`
-	Quality            int       `json:"quality,omitempty"`
-	AvailableQualities []int     `json:"availableQualities,omitempty"`
-	Message            string    `json:"message"`
+	HTTPStatus   int       `json:"httpStatus,omitempty"`
+	Client       string    `json:"client,omitempty"`
+	Protocol     string    `json:"protocol,omitempty"`
+	CFRay        string    `json:"cfRay,omitempty"`
+	ResponseType string    `json:"responseType,omitempty"`
+	Time         time.Time `json:"time"`
+	Level        string    `json:"level"`
+	Event        string    `json:"event"`
+	Source       string    `json:"source,omitempty"`
+	DramaID      string    `json:"dramaId,omitempty"`
+	Host         string    `json:"host,omitempty"`
+	Message      string    `json:"message"`
 }
 
 type diagnosticLog struct {
@@ -49,7 +35,12 @@ type diagnosticLog struct {
 }
 
 func newDiagnosticLog(directory string) *diagnosticLog {
-	return &diagnosticLog{path: filepath.Join(directory, "logs", "app.log"), limit: diagnosticLogBytes}
+	log := &diagnosticLog{path: filepath.Join(directory, "logs", "app.log"), limit: diagnosticLogBytes}
+	// Older versions kept a second backup.
+	if err := os.Remove(log.path + ".2"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "旧诊断日志清理失败：%v\n", PublicError(err))
+	}
+	return log
 }
 
 func (log *diagnosticLog) write(event diagnosticEvent) error {
@@ -75,7 +66,11 @@ func (log *diagnosticLog) write(event diagnosticEvent) error {
 		return err
 	}
 	if info != nil && info.Size()+int64(len(data)) > log.limit {
-		if err := log.rotate(); err != nil {
+		backup := log.path + ".1"
+		if err := os.Remove(backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.Rename(log.path, backup); err != nil {
 			return err
 		}
 	}
@@ -87,41 +82,14 @@ func (log *diagnosticLog) write(event diagnosticEvent) error {
 	return errors.Join(writeErr, file.Close())
 }
 
-func (log *diagnosticLog) rotate() error {
-	oldest := log.path + "." + strconv.Itoa(diagnosticLogBackups)
-	if err := os.Remove(oldest); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	for index := diagnosticLogBackups; index > 0; index-- {
-		previous := log.path
-		if index > 1 {
-			previous += "." + strconv.Itoa(index-1)
-		}
-		if err := os.Rename(previous, log.path+"."+strconv.Itoa(index)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return nil
-}
-
-func redactConfiguredString(cfg *Config, value string) string {
-	for _, secret := range []string{cfg.Token, cfg.AESKeyHex, cfg.InterfaceKey, cfg.ParamKey, cfg.ParamIV} {
-		if secret = strings.TrimSpace(secret); secret != "" {
-			value = strings.ReplaceAll(value, secret, "[redacted]")
-		}
-	}
-	return redactErrorString(value)
-}
-
 func (downloader *Downloader) recordDiagnostic(event diagnosticEvent) {
 	if downloader == nil || downloader.diagnostics == nil {
 		return
 	}
-	event.Message = truncate(redactConfiguredString(&downloader.cfg, event.Message), 4096)
-	event.DramaTitle = truncate(redactConfiguredString(&downloader.cfg, event.DramaTitle), 256)
+	event.Message = Truncate(redactErrorString(event.Message), 4096)
 	if err := downloader.diagnostics.write(event); err != nil {
 		downloader.diagnostics.warningOnce.Do(func() {
-			fmt.Fprintf(os.Stderr, "诊断日志保存失败：%v\n", publicError(err))
+			fmt.Fprintf(os.Stderr, "诊断日志保存失败：%v\n", PublicError(err))
 		})
 	}
 }

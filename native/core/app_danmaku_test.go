@@ -2,291 +2,220 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"strconv"
-	"strings"
-	"sync"
-	"sync/atomic"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 )
 
-const danmakuTestSeries = "1111111111111111111"
-const danmakuTestVideo = "2222222222222222222"
-
-func danmakuTestRow(video, id, text string, offset any) map[string]any {
-	return map[string]any{"comment": map[string]any{
-		"comment_id": id, "common": map[string]any{"group_id": video, "status": 1, "content": map[string]any{"text": text}},
-		"expand": map[string]any{"offset_time": offset},
-	}}
+type danmakuTestProvider struct {
+	registryTestProvider
+	calls   int
+	fail    bool
+	batches func(startMS, durationMS int64) DanmakuPage
 }
 
-func danmakuTestResult(next int, rows []any) map[string]any {
-	return map[string]any{"code": 0, "data": map[string]any{
-		"data_list": rows, "extra": map[string]any{"next_query_danmaku_list_time": next},
-		"common_list_info": map[string]any{"cursor": `{"danmaku_count":250}`, "has_more": false, "total": len(rows)},
-	}}
+func (p *danmakuTestProvider) DanmakuIDs(task Task) (string, string, bool) {
+	if task.Chapter.ID == "" {
+		return "", "", false
+	}
+	return "series-" + task.DramaID, "video-" + task.Chapter.ID, true
 }
 
-func danmakuTestJSON(next int, rows ...any) string {
-	if rows == nil {
-		rows = []any{}
+func (p *danmakuTestProvider) Danmaku(_ context.Context, _, _ string, startMS, durationMS int64) (DanmakuPage, error) {
+	p.calls++
+	if p.fail {
+		return DanmakuPage{}, errors.New("network unavailable")
 	}
-	raw, _ := json.Marshal(danmakuTestResult(next, rows))
-	return string(raw)
+	return p.batches(startMS, durationMS), nil
 }
 
-func TestHongguoDanmakuPreservesSourceTimeline(t *testing.T) {
-	row := func(id string, offset any) map[string]any {
-		return danmakuTestRow(danmakuTestVideo, id, "文字", offset)
-	}
-	rows := []any{row("later", 15000), danmakuTestRow(danmakuTestVideo, "zero", "<b>文字</b>\n后一行", 0), row("zero", 1),
-		row("missing", nil), row("negative", -1), row("past-end", 160000), row("decimal", 1.2),
-		danmakuTestRow("999999999", "wrong-episode", "串集", 0), nil, row("hidden", 5)}
-	nestedMap(rows[len(rows)-1].(map[string]any), "comment", "common")["status"] = 2
-	page, err := parseHongguoDanmaku(danmakuTestResult(30000, rows), danmakuTestVideo, 0, 160000)
-	if err != nil || len(page.Items) != 2 || page.Items[0].ID != "zero" || page.Items[0].TimeMS != 0 || page.Items[1].TimeMS != 15000 {
-		t.Fatalf("source timeline or episode identity lost: %+v %v", page, err)
-	}
-	if page.Items[0].Text != "<b>文字</b> 后一行" || page.Total != 250 || page.NextMS != 30000 {
-		t.Fatalf("text or source count was changed: %+v", page)
-	}
+func newDanmakuTestEngine(t *testing.T, source string, provider *danmakuTestProvider) (*nativeEngine, *nativeDownloadRecord) {
+	t.Helper()
+	descriptor := SourceDescriptor{ID: source, Name: "测试源"}
+	provider.descriptor = descriptor
+	provider.provided = map[reflect.Type]bool{reflect.TypeFor[DanmakuProvider](): true}
+	Register(descriptor, func(Host) Provider { return provider })
+	t.Cleanup(func() { Unregister(source) })
 
-	empty, err := parseHongguoDanmaku(danmakuTestResult(60000, []any{}), danmakuTestVideo, 30000, 160000)
-	if err != nil || empty.Items == nil || len(empty.Items) != 0 || empty.NextMS != 60000 || empty.Total != 250 {
-		t.Fatalf("empty window lost continuation: %+v %v", empty, err)
+	root := t.TempDir()
+	dramaID := source + ":100"
+	jobID := nativeDownloadID(dramaID, 1)
+	output := "测试剧/第1集.mp4"
+	videoPath := filepath.Join(root, filepath.FromSlash(output))
+	if err := os.MkdirAll(filepath.Dir(videoPath), 0700); err != nil {
+		t.Fatal(err)
 	}
-	last, err := parseHongguoDanmaku(danmakuTestResult(180000, []any{}), danmakuTestVideo, 150000, 160000)
-	if err != nil || last.NextMS != 160000 {
-		t.Fatal("last window must end at episode duration")
+	if err := os.WriteFile(videoPath, []byte("mp4data"), 0600); err != nil {
+		t.Fatal(err)
 	}
+	record := &nativeDownloadRecord{
+		nativeDownloadJob: nativeDownloadJob{
+			ID:         jobID,
+			Drama:      LibraryDrama{ID: dramaID, Source: source, Title: "测试剧"},
+			Chapter:    Chapter{ID: "ep1", Source: source, Title: "第1集"},
+			Index:      1,
+			State:      "completed",
+			Bytes:      7,
+			Total:      7,
+			Progress:   1,
+			Created:    1,
+			DurationMS: 65000,
+		},
+		Output: output,
+	}
+	engine := &nativeEngine{
+		downloader: &Downloader{},
+	}
+	engine.downloads = &nativeDownloads{
+		root:       root,
+		engine:     engine,
+		jobs:       map[string]*nativeDownloadRecord{jobID: record},
+		active:     map[string]context.CancelFunc{},
+		converting: map[string]bool{},
+	}
+	return engine, record
 }
 
-func TestHongguoDanmakuRejectsMalformedWindowsAndBoundsText(t *testing.T) {
-	for _, result := range []map[string]any{nil, {"data": map[string]any{"data_list": []any{}}}, danmakuTestResult(0, []any{}), danmakuTestResult(danmakuMaxDurationMS+1, []any{})} {
-		if _, err := parseHongguoDanmaku(result, danmakuTestVideo, 0, 160000); err == nil {
-			t.Fatal("malformed response became a successful empty page")
-		}
-	}
-	rows := []any{}
-	for i := 0; i < 110; i++ {
-		rows = append(rows, danmakuTestRow(danmakuTestVideo, strconv.Itoa(i), strings.Repeat("长", 500), i))
-	}
-	page, err := parseHongguoDanmaku(danmakuTestResult(30000, rows), danmakuTestVideo, 0, 160000)
-	if err != nil || len(page.Items) != 90 || len([]rune(page.Items[0].Text)) != 181 {
-		t.Fatal("unbounded danmaku")
-	}
-}
-
-func TestHongguoDanmakuCacheAndConcurrentRequests(t *testing.T) {
-	var calls atomic.Int32
-	started, release := make(chan struct{}), make(chan struct{})
-	d := rankingTestDownloader(t, func(request *http.Request) (*http.Response, error) {
-		count := calls.Add(1)
-		if request.URL.Path == "/novel/player/video_detail/v1/" {
-			if request.Header.Get("X-Argus") != "" || request.Header.Get("X-Ladon") != "" || request.Header.Get("Comment-Source") != "" {
-				t.Error("comment signatures leaked into the regular player request")
+func TestCacheDownloadDanmakuAndOfflinePlayback(t *testing.T) {
+	version := 1
+	provider := &danmakuTestProvider{
+		batches: func(startMS, durationMS int64) DanmakuPage {
+			next := min(startMS+30000, durationMS)
+			return DanmakuPage{
+				EpisodeID: "video-ep1",
+				StartMS:   startMS,
+				NextMS:    next,
+				Items: []DanmakuItem{
+					{ID: fmt.Sprintf("v%d-%d-a", version, startMS), Text: fmt.Sprintf("v%d-%d", version, startMS), TimeMS: startMS + 500},
+					{ID: fmt.Sprintf("v%d-%d-a", version, startMS), Text: "重复ID", TimeMS: startMS + 600},
+				},
 			}
-			return rankingHTTPResponse(request, 200, `{"code":0}`), nil
-		}
-		if request.URL.Path != "/novel/commentapi/comment/list/"+danmakuTestVideo+"/v1/" || request.Method != http.MethodPost {
-			t.Error("wrong danmaku path")
-		}
-		if request.Context().Value(backgroundCatalogKey{}) != true || request.Header.Get("Comment-Source") != "601" || request.Header.Get("Server-Channel") != "1000" || request.Header.Get("Cookie") != "" {
-			t.Error("danmaku must be anonymous and low priority")
-		}
-		for _, name := range []string{"X-Argus", "X-Ladon", "X-Gorgon", "X-Khronos"} {
-			if request.Header.Get(name) == "" {
-				t.Errorf("missing comment signature: %s", name)
-			}
-		}
-		var body struct {
-			GroupID  string `json:"group_id"`
-			Type     int    `json:"comment_type"`
-			Business struct {
-				BookID   string `json:"book_id"`
-				Start    int    `json:"start_offset_time"`
-				Duration int    `json:"playlet_item_duration"`
-			} `json:"business_param"`
-		}
-		if err := json.NewDecoder(request.Body).Decode(&body); err != nil || body.GroupID != danmakuTestVideo || body.Type != 20 || body.Business.BookID != danmakuTestSeries || body.Business.Duration != 160000 {
-			t.Error("wrong source episode request")
-		}
-		if count == 1 {
-			close(started)
-			<-release
-		}
-		return rankingHTTPResponse(request, 200, danmakuTestJSON(body.Business.Start+30000, danmakuTestRow(danmakuTestVideo, "first", "原弹幕", body.Business.Start))), nil
+		},
+	}
+	engine, record := newDanmakuTestEngine(t, "danmakucachetest", provider)
+	ctx := context.Background()
+
+	result, err := engine.cacheDownloadDanmaku(ctx, record.ID, 0)
+	if err != nil {
+		t.Fatalf("cacheDownloadDanmaku failed: %v", err)
+	}
+	if result["count"] != 3 || result["cached"] != true {
+		t.Fatalf("unexpected cache result: %#v", result)
+	}
+	if !record.DanmakuCached || record.DanmakuCount != 3 {
+		t.Fatalf("record not updated: cached=%v count=%d", record.DanmakuCached, record.DanmakuCount)
+	}
+
+	plan, found, err := engine.downloads.localPlan(record.Drama.ID, 1)
+	if err != nil || !found {
+		t.Fatalf("localPlan failed: found=%v err=%v", found, err)
+	}
+	plan = engine.attachLocalPlayback(ctx, plan, record.Drama.ID, 1)
+	t.Cleanup(func() { engine.nativeReleasePlayback(plan.Session) })
+	if !plan.DanmakuLocal || plan.DanmakuID != "video-ep1" || plan.Session == "" {
+		t.Fatalf("unexpected local plan: %+v", plan)
+	}
+
+	callsBefore := provider.calls
+	provider.fail = true
+	page, err := engine.nativeDanmaku(ctx, nativeInput{
+		PlaybackSession: plan.Session,
+		StartMS:         0,
+		DurationMS:      65000,
 	})
-	results := make(chan error, 8)
-	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			page, err := d.hongguoDanmaku(context.Background(), danmakuTestSeries, danmakuTestVideo, 0, 160000)
-			if err == nil && (len(page.Items) != 1 || page.Items[0].Text != "原弹幕") {
-				err = errors.New("wrong shared page")
-			}
-			if len(page.Items) > 0 {
-				page.Items[0].Text = "caller mutation"
-			}
-			results <- err
-		}()
+	if err != nil {
+		t.Fatalf("offline nativeDanmaku failed: %v", err)
 	}
-	<-started
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := d.hongguoDanmaku(canceled, danmakuTestSeries, danmakuTestVideo, 0, 160000); !errors.Is(err, context.Canceled) {
-		t.Error("a waiting reader could not cancel")
+	if provider.calls != callsBefore {
+		t.Fatalf("offline danmaku hit network: before=%d after=%d", callsBefore, provider.calls)
 	}
-	close(release)
-	wg.Wait()
-	close(results)
-	for err := range results {
-		if err != nil {
-			t.Error(err)
-		}
+	if len(page.Items) != 1 || page.Items[0].Text != "v1-0" || page.NextMS != 30000 {
+		t.Fatalf("unexpected offline page: %+v", page)
 	}
-	if calls.Load() != 1 {
-		t.Fatal("concurrent identical windows were not coalesced")
+
+	provider.fail = false
+	version = 2
+	if _, err := engine.cacheDownloadDanmaku(ctx, record.ID, 0); err != nil {
+		t.Fatalf("overwrite cacheDownloadDanmaku failed: %v", err)
 	}
-	page, err := d.hongguoDanmaku(context.Background(), danmakuTestSeries, danmakuTestVideo, 0, 160000)
-	if err != nil || page.Items[0].Text != "原弹幕" || calls.Load() != 1 {
-		t.Fatal("cache was not isolated from callers")
+	updated, err := engine.nativeDanmaku(ctx, nativeInput{
+		PlaybackSession: plan.Session,
+		StartMS:         30000,
+		DurationMS:      65000,
+	})
+	if err != nil || len(updated.Items) != 1 || updated.Items[0].Text != "v2-30000" {
+		t.Fatalf("overwrite did not take effect: page=%+v err=%v", updated, err)
 	}
-	if _, err := d.hongguoDanmaku(context.Background(), danmakuTestSeries, danmakuTestVideo, 30000, 160000); err != nil || calls.Load() != 2 {
-		t.Fatal("next window reused the wrong cached page")
+
+	if err := engine.downloads.removeFiles(*record); err != nil {
+		t.Fatalf("removeFiles failed: %v", err)
 	}
-	if _, err := d.hongguoAppRequest(context.Background(), http.MethodPost, "/novel/player/video_detail/v1/", nil, map[string]string{"series_id": danmakuTestSeries}); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(engine.downloads.danmakuFile(record.ID)); !os.IsNotExist(err) {
+		t.Fatalf("danmaku cache file survived removeFiles: %v", err)
 	}
 }
 
-func TestHongguoDanmakuCanceledLoadCanBeRetried(t *testing.T) {
-	var calls atomic.Int32
-	started := make(chan struct{})
-	d := rankingTestDownloader(t, func(request *http.Request) (*http.Response, error) {
-		if calls.Add(1) == 1 {
-			close(started)
-			<-request.Context().Done()
-			return nil, request.Context().Err()
-		}
-		return rankingHTTPResponse(request, 200, danmakuTestJSON(30000)), nil
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { _, err := d.hongguoDanmaku(ctx, danmakuTestSeries, danmakuTestVideo, 0, 160000); done <- err }()
-	<-started
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
+func TestLocalPlaybackFallsBackToOnlineDanmaku(t *testing.T) {
+	provider := &danmakuTestProvider{
+		batches: func(startMS, durationMS int64) DanmakuPage {
+			return DanmakuPage{
+				EpisodeID: "video-ep1",
+				StartMS:   startMS,
+				NextMS:    min(startMS+30000, durationMS),
+				Items:     []DanmakuItem{{ID: "online-1", Text: "在线弹幕", TimeMS: startMS + 1000}},
+			}
+		},
 	}
-	if _, err := d.hongguoDanmaku(context.Background(), danmakuTestSeries, danmakuTestVideo, 0, 160000); err != nil || calls.Load() != 2 {
-		t.Fatal("canceled optional load poisoned the cache")
+	engine, record := newDanmakuTestEngine(t, "danmakufallbacktest", provider)
+	ctx := context.Background()
+
+	plan, found, err := engine.downloads.localPlan(record.Drama.ID, 1)
+	if err != nil || !found {
+		t.Fatalf("localPlan failed: found=%v err=%v", found, err)
+	}
+	plan = engine.attachLocalPlayback(ctx, plan, record.Drama.ID, 1)
+	t.Cleanup(func() { engine.nativeReleasePlayback(plan.Session) })
+	if plan.DanmakuLocal || plan.DanmakuID != "video-ep1" || plan.Session == "" {
+		t.Fatalf("unexpected fallback local plan: %+v", plan)
+	}
+
+	page, err := engine.nativeDanmaku(ctx, nativeInput{
+		PlaybackSession: plan.Session,
+		StartMS:         0,
+		DurationMS:      65000,
+	})
+	if err != nil {
+		t.Fatalf("online fallback failed: %v", err)
+	}
+	if provider.calls != 1 || len(page.Items) != 1 || page.Items[0].Text != "在线弹幕" {
+		t.Fatalf("unexpected fallback page: calls=%d page=%+v", provider.calls, page)
 	}
 }
 
-func TestNativeDanmakuUsesPlaybackIdentityAcrossRoutes(t *testing.T) {
-	var calls atomic.Int32
-	engine := sourceFixtureEngine(t, func(request *http.Request) (*http.Response, error) {
-		calls.Add(1)
-		if request.URL.Path != "/novel/commentapi/comment/list/"+danmakuTestVideo+"/v1/" {
-			t.Error("unrelated episode was requested")
-		}
-		return rankingHTTPResponse(request, 200, danmakuTestJSON(30000,
-			danmakuTestRow(danmakuTestVideo, "first", "合成弹幕", 0))), nil
-	})
-	media := providerMedia{URL: "https://media.example.test/first.mp4", Variants: []providerMedia{{URL: "https://media.example.test/second.mp4"}}}
-	choice := nativePlaybackChoices(media, 0)
-	task := Task{DramaID: "hongguo:" + danmakuTestSeries,
-		Chapter: Chapter{Source: sourceHongguo, VideoURL: "hongguo-cenc://" + danmakuTestVideo}}
-	var valid bool
-	choice.danmakuSeries, choice.danmakuVideo, valid = hongguoPlaybackIDs(task)
-	if !valid {
-		t.Fatal("valid source episode rejected")
-	}
-	plan, err := engine.nativeOpenPlayback(context.Background(), choice)
-	if err != nil || plan.DanmakuID != danmakuTestVideo {
-		t.Fatal("playback lost danmaku identity", err)
-	}
-	input := nativeInput{PlaybackSession: plan.Session, DurationMS: 60000}
-	page, err := engine.nativeDanmaku(context.Background(), input)
-	if err != nil || page.EpisodeID != plan.DanmakuID || len(page.Items) != 1 {
-		t.Fatal("wrong bound episode", err)
-	}
-	second, err := engine.nativeNextPlayback(context.Background(), plan.Session)
-	if err != nil || second.DanmakuID != plan.DanmakuID {
-		t.Fatal("fallback lost episode identity", err)
-	}
-	engine.nativeReleasePlayback(plan.Session)
-	if _, err := engine.nativeDanmaku(context.Background(), input); err == nil {
-		t.Fatal("released session still fetched danmaku")
-	}
-	input.PlaybackSession = second.Session
-	if _, err := engine.nativeDanmaku(context.Background(), input); err != nil || calls.Load() != 1 {
-		t.Fatal("fallback did not share the same episode cache", err)
-	}
-	for _, bad := range []nativeInput{
-		{PlaybackSession: second.Session, DurationMS: 0},
-		{PlaybackSession: second.Session, DurationMS: danmakuMaxDurationMS + 1},
-		{PlaybackSession: second.Session, StartMS: -1, DurationMS: 60000},
-		{PlaybackSession: second.Session, StartMS: 60000, DurationMS: 60000},
-	} {
-		if _, err := engine.nativeDanmaku(context.Background(), bad); err == nil {
-			t.Fatal("invalid time accepted")
+func TestSliceOfflineDanmakuSplitsDenseWindow(t *testing.T) {
+	items := make([]DanmakuItem, 110)
+	for i := range items {
+		items[i] = DanmakuItem{
+			ID:     fmt.Sprintf("id-%d", i),
+			Text:   fmt.Sprintf("text-%d", i),
+			TimeMS: int64(i * 100),
 		}
 	}
-	unsupported, err := engine.nativeOpenPlayback(context.Background(), nativePlaybackChoices(media, 0))
-	if err != nil {
-		t.Fatal(err)
+	cached := nativeOfflineDanmaku{
+		Version:    1,
+		EpisodeID:  "ep-dense",
+		DurationMS: 60000,
+		Items:      items,
 	}
-	if _, err := engine.nativeDanmaku(context.Background(), nativeInput{PlaybackSession: unsupported.Session, DurationMS: 60000}); err == nil {
-		t.Fatal("unidentified playback accepted danmaku")
+	first := sliceOfflineDanmaku(cached, "ep-dense", 0, 60000)
+	if len(first.Items) != danmakuPageLimit || first.NextMS != 9000 {
+		t.Fatalf("unexpected first dense slice: len=%d next=%d", len(first.Items), first.NextMS)
 	}
-	for _, video := range []string{"https://media.example.test/first.mp4", "hongguo-cenc://invalid", "hongguo-cenc://123?url=456"} {
-		invalid := task
-		invalid.Chapter.VideoURL = video
-		if _, _, ok := hongguoPlaybackIDs(invalid); ok {
-			t.Fatal("invalid source episode accepted")
-		}
-	}
-}
-
-func TestNativeDanmakuCancellationDoesNotCancelPlayback(t *testing.T) {
-	started := make(chan struct{})
-	engine := sourceFixtureEngine(t, func(request *http.Request) (*http.Response, error) {
-		close(started)
-		<-request.Context().Done()
-		return nil, request.Context().Err()
-	})
-	choice := nativePlaybackChoices(providerMedia{URL: "https://media.example.test/synthetic.mp4"}, 0)
-	choice.danmakuSeries, choice.danmakuVideo = danmakuTestSeries, danmakuTestVideo
-	plan, err := engine.nativeOpenPlayback(context.Background(), choice)
-	if err != nil {
-		t.Fatal(err)
-	}
-	playback, finishPlayback, err := engine.nativeBeginPlayback(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer finishPlayback()
-	input := nativeInput{Action: "danmaku", Session: "owner:danmaku", Sequence: 1,
-		PlaybackSession: plan.Session, DurationMS: 60000}
-	read, finishRead, err := engine.beginRead(context.Background(), input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer finishRead()
-	done := make(chan error, 1)
-	go func() { _, err := engine.nativeDanmaku(read, input); done <- err }()
-	<-started
-	engine.cancelRead(input)
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatal("optional read was not canceled", err)
-	}
-	if playback.Err() != nil || len(engine.playbacks) != 1 {
-		t.Fatal("danmaku cancellation changed playback")
+	second := sliceOfflineDanmaku(cached, "ep-dense", first.NextMS, 60000)
+	if len(second.Items) != 20 || second.NextMS != 39000 {
+		t.Fatalf("unexpected second dense slice: len=%d next=%d", len(second.Items), second.NextMS)
 	}
 }

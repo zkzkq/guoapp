@@ -16,6 +16,39 @@ type nativeSystemProxy struct {
 	HTTPS  string   `json:"https"`
 	Bypass []string `json:"bypass"`
 	PAC    bool     `json:"pac"`
+	PACURL string   `json:"-"`
+}
+
+func (router *proxyRouter) resolveSystem(request *http.Request) (*url.URL, error) {
+	system := router.systemSettings()
+	if system.PACURL != "" {
+		address, err := platformPACProxy(system.PACURL, request.URL)
+		if err == nil {
+			return address, nil
+		}
+		router.reportPACFailure(request.URL.Hostname(), err)
+	}
+	return system.resolve(request)
+}
+
+func (router *proxyRouter) reportPACFailure(host string, err error) {
+	message := err.Error()
+	router.mu.Lock()
+	if router.pacFailures == nil || len(router.pacFailures) >= 64 {
+		router.pacFailures = map[string]time.Time{}
+	}
+	last, seen := router.pacFailures[message]
+	if seen && time.Since(last) < 5*time.Minute {
+		router.mu.Unlock()
+		return
+	}
+	router.pacFailures[message] = time.Now()
+	record := router.record
+	router.mu.Unlock()
+	if record != nil {
+		record(diagnosticEvent{Event: "proxy.pac_failed", Level: "warning", Host: host,
+			Message: "自动代理脚本解析失败，已改用系统静态代理、环境变量或直连：" + message})
+	}
 }
 
 func (proxy nativeSystemProxy) resolve(request *http.Request) (*url.URL, error) {
@@ -34,7 +67,7 @@ func (proxy nativeSystemProxy) resolve(request *http.Request) (*url.URL, error) 
 		address = proxy.HTTPS
 	}
 	if address == "" {
-		if proxy.PAC {
+		if proxy.PAC && proxy.PACURL == "" {
 			return nil, errors.New("系统使用自动代理脚本，请在网络设置中配置手动代理或选择直连")
 		}
 		return http.ProxyFromEnvironment(request)

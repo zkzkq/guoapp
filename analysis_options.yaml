@@ -8,3 +8,6 @@ analyzer:
     - android/**
     - windows/**
     - ios/**
+    - macos/**
+    - packages/media_kit_video/**
+    - linux/**

@@ -45,6 +45,7 @@ type Drama struct {
 	SortName          string             `json:"sortName"`
 	SortNameSnake     string             `json:"sort_name"`
 	Remark            string             `json:"remark,omitempty"`
+	Badge             string             `json:"badge,omitempty"`
 	Score             string             `json:"score,omitempty"`
 	Views             string             `json:"views,omitempty"`
 	Heat              string             `json:"heat,omitempty"`
@@ -74,6 +75,8 @@ type Chapter struct {
 	MediaSize      int64           `json:"mediaSize"`
 	PageURL        string          `json:"pageUrl,omitempty"`
 	Referer        string          `json:"referer,omitempty"`
+	Vertical       *bool           `json:"vertical,omitempty"`
+	MediaType      string          `json:"mediaType,omitempty"`
 }
 
 func (c Chapter) EpisodeString(fallback int) string {

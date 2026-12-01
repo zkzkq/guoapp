@@ -12,18 +12,20 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 type nativeStreamAsset struct {
 	kind        string
 	address     string
+	localFile   string
 	data        []byte
 	contentType string
 	total       int64
@@ -32,7 +34,9 @@ type nativeStreamAsset struct {
 }
 
 type nativeStreamSession struct {
-	credentials  *providerMediaCredentials
+	origin       string
+	credentials  *MediaCredentials
+	source       string
 	mu           sync.Mutex
 	assets       map[string]nativeStreamAsset
 	referer      string
@@ -41,37 +45,80 @@ type nativeStreamSession struct {
 	cancel       context.CancelFunc
 	lastUsed     time.Time
 	diagnosticID string
-	created      time.Time
+	cencKey      []byte
+	cencAuto     bool
+	cencMu       sync.Mutex
+	cenc         *cencLayout
 }
 
 type nativeStreamServer struct {
 	mu         sync.Mutex
+	listenerMu sync.Mutex
 	downloader *Downloader
 	address    string
 	sessions   map[string]*nativeStreamSession
 	server     *http.Server
+	lan        *http.Server
+	lanPort    int
+	lanListen  string
+}
+
+func (stream *nativeStreamServer) lanOrigin(device string) (string, error) {
+	if _, _, err := net.SplitHostPort(device); err != nil {
+		device = net.JoinHostPort(device, "80")
+	}
+	probe, err := net.Dial("udp4", device)
+	if err != nil {
+		return "", fmt.Errorf("无法确定本机在局域网中的地址：%w", err)
+	}
+	host := probe.LocalAddr().(*net.UDPAddr).IP.String()
+	_ = probe.Close()
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if stream.lan == nil {
+		listener, err := net.Listen("tcp4", stream.lanListen)
+		if err != nil {
+			return "", fmt.Errorf("无法开启局域网投屏服务：%w", err)
+		}
+		stream.lan = &http.Server{Handler: http.HandlerFunc(stream.nativeServe), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
+		stream.lanPort = listener.Addr().(*net.TCPAddr).Port
+		go func(server *http.Server) { _ = server.Serve(listener) }(stream.lan)
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(stream.lanPort)), nil
+}
+
+func (stream *nativeStreamServer) lanClose() {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if stream.lan != nil {
+		_ = stream.lan.Close()
+		stream.lan = nil
+	}
+}
+
+func (session *nativeStreamSession) lanPlaylist(request *http.Request, body string) string {
+	if origin := "http://" + request.Host; origin != session.origin {
+		return strings.ReplaceAll(body, session.origin+"/", origin+"/")
+	}
+	return body
 }
 
 func (stream *nativeStreamServer) nativeRequest(request *http.Request) (*http.Response, error) {
 	client := *stream.downloader.client
 	client.Timeout = 0
 	info, _ := request.Context().Value(nativeStreamDiagnosticKey{}).(nativeStreamDiagnostic)
-	if info.started.IsZero() {
-		info.started = time.Now()
-	}
-	info.method = request.Method
-	stream.nativeLog(info, "upstream_start", request.URL.String(), "", 0, "")
-	request = request.WithContext(httptrace.WithClientTrace(request.Context(), stream.nativeTrace(info, request.URL.String())))
 	response, err := stream.downloader.doMediaRequestWithClient(request, &client)
 	if err != nil {
-		stream.nativeLog(info, "upstream_error", request.URL.String(), "error="+nativeStreamError(err), 0, "")
+		stream.nativeLogError(info, "upstream_error", request.URL.String(), err, "")
 		return response, err
 	}
 	address := request.URL.String()
 	if response.Request != nil && response.Request.URL != nil {
 		address = response.Request.URL.String()
 	}
-	stream.nativeLog(info, "upstream_headers", address, "", response.StatusCode, response.Header.Get("Content-Type"))
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
+		stream.nativeLog(info, "upstream_status", address, "", response.StatusCode, response.Header.Get("Content-Type"))
+	}
 	response.Body = &nativeDiagnosticBody{ReadCloser: response.Body, stream: stream, info: info, address: address}
 	return response, nil
 }
@@ -79,25 +126,86 @@ func (stream *nativeStreamServer) nativeRequest(request *http.Request) (*http.Re
 var nativePlaylistURI = regexp.MustCompile(`URI="([^"]+)"`)
 
 func newNativeStreamServer(d *Downloader) (*nativeStreamServer, error) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, errors.New("无法初始化本机播放器")
+	stream := &nativeStreamServer{downloader: d, lanListen: ":0", sessions: map[string]*nativeStreamSession{}}
+	if err := stream.startLoopback(); err != nil {
+		return nil, err
 	}
-	stream := &nativeStreamServer{downloader: d, address: "http://" + listener.Addr().String(), sessions: map[string]*nativeStreamSession{}}
-	server := &http.Server{Handler: http.HandlerFunc(stream.nativeServe), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
-	stream.server = server
-	go func() { _ = server.Serve(listener) }()
 	return stream, nil
 }
 
-func (stream *nativeStreamServer) nativeOpen(media providerMedia) (string, string) {
+// startLoopback requires listenerMu once the stream has been published.
+func (stream *nativeStreamServer) startLoopback() error {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		recordStreamListener(stream.downloader, "listen_failed", 0, err)
+		return errors.New("无法初始化本机播放器")
+	}
+	server := &http.Server{Handler: http.HandlerFunc(stream.nativeServe), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
+	previous := stream.server
+	stream.server = server
+	stream.address = "http://" + listener.Addr().String()
+	port := listener.Addr().(*net.TCPAddr).Port
+	recordStreamListener(stream.downloader, "listen_started", port, nil)
+	go func() {
+		recordStreamListener(stream.downloader, "listen_exited", port, server.Serve(listener))
+	}()
+	if previous != nil {
+		_ = previous.Close()
+	}
+	return nil
+}
+
+func (stream *nativeStreamServer) ensureLoopback(ctx context.Context) error {
+	stream.listenerMu.Lock()
+	defer stream.listenerMu.Unlock()
+	// iOS can defunct a suspended app's listener without closing its descriptor.
+	dialer := net.Dialer{Timeout: 500 * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "tcp4", strings.TrimPrefix(stream.address, "http://"))
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err == nil {
+		return nil
+	}
+	_, portText, _ := net.SplitHostPort(strings.TrimPrefix(stream.address, "http://"))
+	port, _ := strconv.Atoi(portText)
+	recordStreamListener(stream.downloader, "listen_probe_failed", port, err)
+	return stream.startLoopback()
+}
+
+func recordStreamListener(d *Downloader, event string, port int, err error) {
+	level := "info"
+	message := fmt.Sprintf("port=%d", port)
+	switch {
+	case errors.Is(err, http.ErrServerClosed):
+		message += " reason=server_closed"
+	case err != nil:
+		level = "warning"
+		message += " reason=" + nativeStreamError(err)
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			message += fmt.Sprintf(" errno=%d", errno)
+		}
+	}
+	d.recordDiagnostic(diagnosticEvent{
+		Event: "stream." + event, Level: level, Host: "127.0.0.1", Message: message,
+	})
+}
+
+func (stream *nativeStreamServer) nativeOpen(source string, media ProviderMedia) (string, string) {
 	tokenBytes := make([]byte, 24)
 	if _, err := rand.Read(tokenBytes); err != nil {
 		panic(err)
 	}
 	token := hex.EncodeToString(tokenBytes)
-	ctx, cancel := context.WithCancel(providerMediaContext(context.Background(), media.credentials))
-	session := &nativeStreamSession{assets: map[string]nativeStreamAsset{}, referer: media.Referer, key: media.HLSKey, ctx: ctx, cancel: cancel, lastUsed: time.Now(), credentials: media.credentials, diagnosticID: nativeStreamID(token), created: time.Now()}
+	ctx, cancel := context.WithCancel(providerMediaContext(context.Background(), media.Credentials))
+	stream.listenerMu.Lock()
+	origin := stream.address
+	stream.listenerMu.Unlock()
+	session := &nativeStreamSession{origin: origin, assets: map[string]nativeStreamAsset{}, referer: media.Referer, key: media.HLSKey, cencKey: append([]byte(nil), media.CENCKey...), ctx: ctx, cancel: cancel, lastUsed: time.Now(), credentials: media.Credentials, source: source, diagnosticID: nativeStreamID(token)}
 	stream.mu.Lock()
 	for id, old := range stream.sessions {
 		if time.Since(old.lastUsed) > 10*time.Minute {
@@ -130,12 +238,13 @@ func (stream *nativeStreamServer) nativeOpen(media providerMedia) (string, strin
 	if isHLS || strings.Contains(entry.contentType, "mpegurl") {
 		entry.kind = "entry_playlist"
 	}
-	stream.nativeLog(nativeStreamDiagnostic{session: session.diagnosticID, asset: entry.kind, started: session.created}, "session_open", media.URL, "", 0, "")
 	return stream.nativeAsset(token, session, entry), token
 }
 
 func (stream *nativeStreamServer) nativeCancel(session *nativeStreamSession, reason string) {
-	stream.nativeLog(nativeStreamDiagnostic{session: session.diagnosticID, started: session.created}, "session_cancel", "", "reason="+reason, 0, "")
+	if reason != "release" {
+		stream.nativeLog(nativeStreamDiagnostic{session: session.diagnosticID}, "session_cancel", "", "reason="+reason, 0, "")
+	}
 	session.cancel()
 }
 
@@ -171,7 +280,7 @@ func (stream *nativeStreamServer) nativeAsset(token string, session *nativeStrea
 		session.assets[id] = asset
 	}
 	session.mu.Unlock()
-	return stream.address + "/" + token + "/" + id
+	return session.origin + "/" + token + "/" + id
 }
 
 func (stream *nativeStreamServer) nativeRewrite(token string, session *nativeStreamSession, body, base string) (string, error) {
@@ -192,7 +301,7 @@ func (stream *nativeStreamServer) nativeRewrite(token string, session *nativeStr
 				return ""
 			}
 			address := parsed.ResolveReference(relative).String()
-			if !isProviderHTTPMediaURL(address) {
+			if !IsProviderHTTPMediaURL(address) {
 				return ""
 			}
 			kind := "segment"
@@ -254,17 +363,6 @@ func (stream *nativeStreamServer) nativeRewrite(token string, session *nativeStr
 }
 
 func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, request *http.Request) {
-	info := nativeStreamDiagnostic{request: nativeStreamRequestID.Add(1), started: time.Now(), method: request.Method, asset: "unknown"}
-	observed := &nativeDiagnosticWriter{ResponseWriter: writer}
-	writer = observed
-	stream.nativeLog(info, "local_request", "", "", 0, "")
-	defer func() {
-		status := observed.status
-		if status == 0 {
-			status = http.StatusOK
-		}
-		stream.nativeLog(info, "local_response", "", fmt.Sprintf("bytes=%d write_error=%s client_context=%s", observed.bytes, nativeStreamError(observed.err), nativeStreamError(request.Context().Err())), status, writer.Header().Get("Content-Type"))
-	}()
 	if request.Method != http.MethodGet && request.Method != http.MethodHead {
 		writer.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -274,7 +372,6 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 		http.NotFound(writer, request)
 		return
 	}
-	info.session = nativeStreamID(parts[0])
 	stream.mu.Lock()
 	session := stream.sessions[parts[0]]
 	if session != nil {
@@ -288,19 +385,22 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	session.mu.Lock()
 	asset, found := session.assets[parts[1]]
 	session.mu.Unlock()
-	info.session = session.diagnosticID
-	info.asset = asset.kind
-	stream.nativeLog(info, "asset_request", asset.address, "", 0, asset.contentType)
+	info := nativeStreamDiagnostic{session: session.diagnosticID, asset: asset.kind}
 	if !found {
+		stream.nativeLog(info, "asset_missing", "", "", 0, "")
 		http.NotFound(writer, request)
 		return
 	}
-	ctx, cancel := context.WithCancel(providerMediaContext(request.Context(), session.credentials))
+	ctx, cancel := context.WithCancel(providerMediaContext(withProxySource(request.Context(), session.source), session.credentials))
 	defer cancel()
 	ctx = context.WithValue(ctx, nativeStreamDiagnosticKey{}, info)
 	stop := context.AfterFunc(session.ctx, cancel)
 	defer stop()
 	writer.Header().Set("Cache-Control", "no-store")
+	if len(session.cencKey) > 0 && asset.kind == "media" && (session.cencAuto || request.URL.Query().Get("decrypt") == "1") {
+		stream.nativeServeDecrypted(ctx, writer, request, session, asset)
+		return
+	}
 	if len(asset.data) > 0 && asset.total > int64(len(asset.data)) {
 		if stream.nativeServePrefix(ctx, writer, request, session, asset) {
 			return
@@ -310,14 +410,14 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	if len(asset.data) > 0 {
 		if strings.Contains(asset.contentType, "mpegurl") {
 			body, err := stream.nativeRewrite(parts[0], session, string(asset.data), asset.address)
-			stream.nativeLog(info, "playlist_rewrite", asset.address, "kind="+nativePlaylistKind(string(asset.data))+" error="+nativeStreamError(err), 0, "")
 			if err != nil {
+				stream.nativeLog(info, "playlist_rewrite", asset.address, "kind="+nativePlaylistKind(string(asset.data))+" error="+nativeStreamError(err), 0, "")
 				http.Error(writer, err.Error(), http.StatusBadGateway)
 				return
 			}
 			writer.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			if request.Method == http.MethodGet {
-				_, _ = io.WriteString(writer, body)
+				_, _ = io.WriteString(writer, session.lanPlaylist(request, body))
 			}
 		} else {
 			writer.Header().Set("Content-Type", asset.contentType)
@@ -333,7 +433,7 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 		http.Error(writer, "媒体地址无效", http.StatusBadGateway)
 		return
 	}
-	upstream.Header.Set("User-Agent", userAgent)
+	upstream.Header.Set("User-Agent", UserAgent)
 	upstream.Header.Set("Referer", session.referer)
 	for _, name := range []string{"Range", "If-Range"} {
 		if value := request.Header.Get(name); value != "" {
@@ -378,7 +478,7 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	if playlist && request.Method == http.MethodGet {
 		body, err := io.ReadAll(io.LimitReader(reader, 4<<20+1))
 		if err != nil || len(body) > 4<<20 {
-			stream.nativeLog(info, "playlist_read_failed", finalURL.String(), "error="+nativeStreamError(err), 0, contentType)
+			stream.nativeLogError(info, "playlist_read_failed", finalURL.String(), err, contentType)
 			http.Error(writer, "播放列表过大或读取失败", http.StatusBadGateway)
 			return
 		}
@@ -389,13 +489,13 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 			return
 		}
 		rewritten, err := stream.nativeRewrite(parts[0], session, text, finalURL.String())
-		stream.nativeLog(info, "playlist_rewrite", finalURL.String(), "kind="+nativePlaylistKind(text)+" error="+nativeStreamError(err), 0, contentType)
 		if err != nil {
+			stream.nativeLog(info, "playlist_rewrite", finalURL.String(), "kind="+nativePlaylistKind(text)+" error="+nativeStreamError(err), 0, contentType)
 			http.Error(writer, err.Error(), http.StatusBadGateway)
 			return
 		}
 		writer.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		_, _ = io.WriteString(writer, rewritten)
+		_, _ = io.WriteString(writer, session.lanPlaylist(request, rewritten))
 		return
 	}
 	for _, name := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
@@ -405,9 +505,6 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	}
 	writer.WriteHeader(response.StatusCode)
 	if request.Method == http.MethodGet {
-		_, err := io.Copy(writer, reader)
-		if err != nil {
-			stream.nativeLog(info, "transfer_error", finalURL.String(), "error="+nativeStreamError(err), 0, contentType)
-		}
+		_, _ = io.Copy(writer, reader)
 	}
 }
