@@ -77,9 +77,9 @@ jobs:
           echo "上游新增 $count 个提交，合并到 fork main。"
           git merge --no-ff --no-commit -m "chore(sync): merge upstream ${upstream_sha:0:7} [skip ci]" upstream/main || true
 
-          # 始终保留 fork 的 Android-only CI 策略，避免上游全平台 workflow 回到本仓库
+          # 始终保留 fork 的 Android + Windows 构建与发布策略，避免上游全平台 workflow 回到本仓库
           git rm -f .github/workflows/build.yml >/dev/null 2>&1 || true
-          git checkout HEAD -- .github/workflows/android-build.yml 2>/dev/null || true
+          git checkout HEAD -- .github/workflows/android-build.yml .github/workflows/windows-build.yml .github/workflows/daily-sync-release.yml 2>/dev/null || true
 
           unresolved=$(git diff --name-only --diff-filter=U)
           if [ -n "$unresolved" ]; then
@@ -114,7 +114,7 @@ jobs:
             echo "- 上游：\`${UPSTREAM_REPO}@${upstream_sha:0:7}\`"
             echo "- fork：\`${merged_sha:0:7}\`"
             echo "- 版本：\`${version}\`"
-            echo "- 已保留 fork 的 Android-only CI 策略"
+            echo "- 已保留 fork 的 Android + Windows 构建与发布策略"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
@@ -125,9 +125,15 @@ jobs:
       abi: ${{ inputs.abi || 'all' }}
     secrets: inherit
 
+  build_windows:
+    needs: sync
+    if: needs.sync.outputs.updated == 'true' || inputs.force_build
+    uses: ./.github/workflows/windows-build.yml
+    secrets: inherit
+
   release:
-    needs: [sync, build]
-    if: (needs.sync.outputs.updated == 'true' || inputs.force_build) && needs.build.result == 'success'
+    needs: [sync, build, build_windows]
+    if: (needs.sync.outputs.updated == 'true' || inputs.force_build) && needs.build.result == 'success' && needs.build_windows.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -138,8 +144,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: guoapp-android-apk
           path: release
+          merge-multiple: true
 
       - name: Publish nightly release
         env:
@@ -171,6 +177,10 @@ jobs:
           - *-arm64-v8a.apk：适用于较新的安卓设备
           - *-armeabi-v7a.apk：适用于较老的安卓设备，电视推荐使用此版本
           - *-x86_64.apk：适用于模拟器
+
+          Windows：
+          - *-windows-x64-setup.exe：安装包，默认安装到当前用户，无需管理员权限；安装时可改为所有用户
+          - *-windows-x64.zip：便携版，解压后运行 guoapp.exe；设置、记录、海报缓存和默认下载都保存在程序旁的 userdata 目录，升级时把旧版的 userdata 目录复制过来即可
 
           国内下载加速：在任意安装包直链前加上镜像前缀即可下载，例如 https://gh-proxy.org/、https://gh-proxy.com/、https://edgeone.gh-proxy.org/、https://ghfast.top/ 。
 

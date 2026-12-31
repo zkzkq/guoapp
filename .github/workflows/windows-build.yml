@@ -1,0 +1,163 @@
+name: Build Windows packages
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  schedule:
+    - cron: '20 20 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      HONGGUO_DEPLOY_KEY: ${{ secrets.HONGGUO_DEPLOY_KEY }}
+      HONGGUO_REPO_TOKEN: ${{ secrets.HONGGUO_REPO_TOKEN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout bundled module (deploy key)
+        if: env.HONGGUO_DEPLOY_KEY != ''
+        uses: actions/checkout@v4
+        with:
+          repository: guoapp-modules/hongguo
+          ssh-key: ${{ env.HONGGUO_DEPLOY_KEY }}
+          path: bundled-modules/hongguo
+          persist-credentials: false
+
+      - name: Checkout bundled module (token)
+        if: env.HONGGUO_DEPLOY_KEY == '' && env.HONGGUO_REPO_TOKEN != ''
+        uses: actions/checkout@v4
+        with:
+          repository: guoapp-modules/hongguo
+          token: ${{ env.HONGGUO_REPO_TOKEN }}
+          path: bundled-modules/hongguo
+          persist-credentials: false
+
+      - name: Resolve bundled modules
+        shell: bash
+        id: modules
+        run: |
+          set -euo pipefail
+          if [ -f bundled-modules/hongguo/manifest.json ] && [ -f bundled-modules/hongguo/main.js ]; then
+            echo "BUNDLED_MODULES=bundled-modules/hongguo" >> "$GITHUB_ENV"
+            echo "has_hongguo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "BUNDLED_MODULES=" >> "$GITHUB_ENV"
+            echo "has_hongguo=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### 本次构建未包含内置红果站源"
+              echo ""
+              echo "未配置可用的 \`HONGGUO_DEPLOY_KEY\` / \`HONGGUO_REPO_TOKEN\`（或模块目录不完整），已继续构建不带内置模块的安装包。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: native/go.mod
+          cache-dependency-path: native/go.sum
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+
+      - name: Set up MinGW-w64
+        shell: pwsh
+        run: |
+          choco install mingw --no-progress -y
+          $exe = Get-ChildItem -Path 'C:\ProgramData\mingw64', 'C:\ProgramData\chocolatey\lib\mingw' `
+                   -Recurse -Include 'x86_64-w64-mingw32-gcc.exe', 'gcc.exe' -ErrorAction SilentlyContinue |
+                 Select-Object -First 1 -ExpandProperty FullName
+          if (-not $exe) { $exe = (Get-Command x86_64-w64-mingw32-gcc -ErrorAction SilentlyContinue).Source }
+          if (-not $exe) { throw 'MinGW-w64 安装失败，找不到 gcc' }
+          Split-Path $exe | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $exe --version | Select-Object -First 1
+
+      - name: Set up Inno Setup
+        shell: pwsh
+        run: choco upgrade innosetup --no-progress -y
+
+      - name: Build Windows packages
+        shell: bash
+        id: build
+        run: |
+          set -o pipefail
+          python scripts/build_windows.py 2>&1 | tee build-windows.log
+
+      - name: Upload build log on failure
+        if: failure()
+        shell: bash
+        run: |
+          if [ -f build-windows.log ]; then
+            {
+              echo "### 构建日志（末尾 250 行）"
+              echo '```'
+              tail -n 250 build-windows.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+
+      - name: Verify Windows packages
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip_file=$(find dist/windows -maxdepth 1 -name '*-windows-x64.zip' | head -n1)
+          setup_file=$(find dist/windows -maxdepth 1 -name '*-windows-x64-setup.exe' | head -n1)
+          if [ -z "$zip_file" ] || [ -z "$setup_file" ]; then
+            echo "Windows 产物不完整：zip=$zip_file setup=$setup_file" >&2
+            exit 1
+          fi
+          python - "$zip_file" "$setup_file" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import hashlib, os, sys, zipfile
+          zip_file, setup_file, summary = sys.argv[1:4]
+          with zipfile.ZipFile(zip_file) as archive:
+              names = archive.namelist()
+              for required in ('guoapp.exe', 'duanju_core.dll', 'flutter_windows.dll', 'data/app.so'):
+                  if required not in names:
+                      raise SystemExit(f'便携版缺少 {required}')
+          lines = ['### Windows 产物校验', '', '| 文件 | 大小 | SHA-256 |', '| --- | --- | --- |']
+          for path in (zip_file, setup_file):
+              digest = hashlib.sha256(open(path, 'rb').read()).hexdigest()
+              lines.append(f'| {os.path.basename(path)} | {os.path.getsize(path):,} | `{digest}` |')
+          with open(summary, 'a', encoding='utf-8') as fp:
+              fp.write('\n'.join(lines) + '\n')
+          print('\n'.join(lines))
+          PY
+
+      - name: Upload Windows artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guoapp-windows-packages
+          path: dist/windows/*
+          if-no-files-found: error
+          retention-days: 14
