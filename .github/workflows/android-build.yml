@@ -1,0 +1,215 @@
+name: Build Android APK
+
+on:
+  workflow_call:
+    inputs:
+      abi:
+        description: '目标 ABI（all = 三个架构全部构建）'
+        type: string
+        default: all
+        required: false
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: '目标 ABI（all = 三个架构全部构建）'
+        type: choice
+        default: all
+        options:
+          - all
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  schedule:
+    - cron: '20 20 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HONGGUO_DEPLOY_KEY: ${{ secrets.HONGGUO_DEPLOY_KEY }}
+      HONGGUO_REPO_TOKEN: ${{ secrets.HONGGUO_REPO_TOKEN }}
+      SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+      SIGNING_CERT_SHA256: ${{ vars.SIGNING_CERT_SHA256 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout bundled module (deploy key)
+        if: env.HONGGUO_DEPLOY_KEY != ''
+        uses: actions/checkout@v4
+        with:
+          repository: guoapp-modules/hongguo
+          ssh-key: ${{ env.HONGGUO_DEPLOY_KEY }}
+          path: bundled-modules/hongguo
+          persist-credentials: false
+
+      - name: Checkout bundled module (token)
+        if: env.HONGGUO_DEPLOY_KEY == '' && env.HONGGUO_REPO_TOKEN != ''
+        uses: actions/checkout@v4
+        with:
+          repository: guoapp-modules/hongguo
+          token: ${{ env.HONGGUO_REPO_TOKEN }}
+          path: bundled-modules/hongguo
+          persist-credentials: false
+
+      - name: Resolve bundled modules
+        id: modules
+        run: |
+          set -euo pipefail
+          if [ -f bundled-modules/hongguo/manifest.json ] && [ -f bundled-modules/hongguo/main.js ]; then
+            echo "BUNDLED_MODULES=bundled-modules/hongguo" >> "$GITHUB_ENV"
+            echo "has_hongguo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "BUNDLED_MODULES=" >> "$GITHUB_ENV"
+            echo "has_hongguo=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### 本次构建未包含内置红果站源"
+              echo ""
+              echo "未配置可用的 \`HONGGUO_DEPLOY_KEY\` / \`HONGGUO_REPO_TOKEN\`（或模块目录不完整），已继续构建不带内置模块的安装包。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: native/go.mod
+          cache-dependency-path: native/go.sum
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36'
+          accept-android-sdk-licenses: true
+
+      - name: Install Android NDK
+        run: sdkmanager 'ndk;28.2.13676358'
+
+      - name: Configure Android signing
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEYSTORE_BASE64:-}" ]; then
+            echo "SIGNING_MODE=debug" >> "$GITHUB_ENV"
+            {
+              echo "### 使用 debug keystore 签名"
+              echo ""
+              echo "未配置 \`SIGNING_KEYSTORE_BASE64\`，本次产物为测试签名（每次构建签名不同，不能覆盖安装已有版本）。"
+              echo "配置 \`SIGNING_KEYSTORE_BASE64\` / \`SIGNING_KEYSTORE_PASSWORD\` / \`SIGNING_KEY_ALIAS\` / \`SIGNING_KEY_PASSWORD\` 后自动使用正式签名。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.jks"
+          {
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks"
+            echo "SIGNING_MODE=release"
+          } >> "$GITHUB_ENV"
+          echo "### 使用 release keystore 签名" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build Android APKs
+        id: build
+        run: |
+          set -o pipefail
+          args=()
+          if [ -n "${{ inputs.abi }}" ] && [ "${{ inputs.abi }}" != "all" ]; then
+            args+=(--abi "${{ inputs.abi }}")
+          fi
+          python scripts/build_android.py ${args[@]+"${args[@]}"} 2>&1 | tee build-android.log
+
+      - name: Upload build log on failure
+        if: failure()
+        run: |
+          if [ -f build-android.log ]; then
+            {
+              echo "### 构建日志（末尾 250 行）"
+              echo '```'
+              tail -n 250 build-android.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+
+      - name: Verify APK signatures
+        if: success()
+        run: |
+          set -euo pipefail
+          apksigner=$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f 2>/dev/null | sort | tail -n1 || true)
+          if [ -z "$apksigner" ]; then
+            sdkmanager 'build-tools;35.0.0' >/dev/null
+            apksigner=$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f | sort | tail -n1)
+          fi
+          echo "apksigner: $apksigner"
+          expected=$(printf '%s' "${SIGNING_CERT_SHA256:-}" | tr -d ': ' | tr '[:upper:]' '[:lower:]')
+          {
+            echo "### 产物校验"
+            echo ""
+            echo "| APK | SHA-256（证书） | 大小 |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for apk in dist/android/*.apk; do
+            if ! output=$("$apksigner" verify --verbose --min-sdk-version 24 --print-certs "$apk" 2>&1); then
+              printf '%s\n' "$output" >&2
+              echo "APK 签名校验失败：$(basename "$apk")" >&2
+              exit 1
+            fi
+            printf '%s\n' "$output" | grep -iE "Verified using|SHA-256 digest" || true
+            digest=$(printf '%s\n' "$output" | grep -iE "certificate SHA-256 digest" | grep -vi "source stamp" | sed -E 's/.*digest:[[:space:]]*//' | head -n1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+            if [ "${SIGNING_MODE:-debug}" = "release" ] && [ -n "$expected" ]; then
+              if [ -z "$digest" ]; then
+                echo "未能从 apksigner 输出解析证书 SHA-256 指纹：$(basename "$apk")" >&2
+                exit 1
+              fi
+              if [ "$digest" != "$expected" ]; then
+                echo "签名证书与 SIGNING_CERT_SHA256 不一致：$(basename "$apk")（实际 $digest，期望 $expected）" >&2
+                exit 1
+              fi
+            fi
+            size=$(stat -c%s "$apk" | numfmt --to=iec)
+            echo "| $(basename "$apk") | \`$digest\` | $size |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload APK artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guoapp-android-apk
+          path: dist/android/*.apk
+          if-no-files-found: error
+          retention-days: 14
